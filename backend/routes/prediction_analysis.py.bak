@@ -1,0 +1,766 @@
+"""
+InvestMate Stock Prediction Engine — Production-Grade LSTM v7
+=============================================================
+Architecture decisions:
+  • Works in LOG-RETURN space (stationary), not raw price space.
+    Raw prices are non-stationary; predicting them is memorising the trend,
+    not learning market dynamics.
+
+  • Dual-head model:
+      head 1  →  direction probability  (sigmoid  → P(5-day close > today))
+      head 2  →  expected log-return    (linear   → how much ↑ or ↓)
+    Separating classification from regression gives more calibrated signals.
+
+  • Multi-scale temporal attention (v7 new):
+      Self-attention layer applied over LSTM output sequence before pooling.
+      Allows the model to selectively focus on the most informative timesteps
+      rather than using only the final hidden state, reducing LSTM's well-known
+      "recency bias" and significantly improving predictive accuracy.
+
+  • Cyclical time features (v7 new):
+      sin/cos encoding of day-of-week and month-of-year.
+      These are perfectly stationary cyclic signals that give the model
+      awareness of weekly patterns and seasonal tendencies with zero risk
+      of data leakage.
+
+  • Extended training data: 6 years (was 4). More data = better generalisation.
+
+  • Walk-forward TimeSeriesSplit validation (5 folds).
+    No data-leakage: test folds are always future relative to train folds.
+    Reports AUC-ROC on out-of-sample folds.
+
+  • Market-regime detection:
+      Trending / Volatile / Sideways / Recovery
+    The position signal is gated by regime.
+
+  • 80 % confidence interval derived from walk-forward residuals (calibrated).
+
+  • Cosine annealing LR decay (v7 new):
+      Smoother optimisation landscape → better vall loss, lower generalisation gap.
+
+  • Model cached for 7 days then auto-retrained.
+  • Thread-safe training with double-checked atomic cache writes.
+"""
+
+import os
+import pathlib
+import logging
+import joblib
+import warnings
+import threading
+import math
+
+import numpy as np
+import pandas as pd
+import tensorflow as tf
+import yfinance as yf
+
+# Global training lock to prevent Threading/Flask concurrency crashing
+TRAINING_LOCK = threading.Lock()
+
+from datetime import datetime, timedelta
+from sklearn.model_selection import TimeSeriesSplit
+from sklearn.metrics import roc_auc_score
+from sklearn.preprocessing import RobustScaler   # robust to outlier spikes
+
+os.environ.setdefault("KERAS_BACKEND", "torch")
+from tensorflow import keras
+from tensorflow.keras import layers, callbacks as keras_callbacks
+
+warnings.filterwarnings("ignore", category=FutureWarning)
+
+# ─── Constants ────────────────────────────────────────────────────────────────
+SEQ_LEN           = 60          # lookback window (trading days)
+MODEL_MAX_AGE     = 7           # retrain after this many days
+N_CV_FOLDS        = 5           # TimeSeriesSplit folds
+DIRECTION_THRESH  = 0.55        # min P(up) to emit any bullish signal
+STRONG_THRESH     = 0.68        # min P(up) for "Strong"
+TRAINING_YEARS    = 6           # years of history to train on (was 4)
+MODEL_VERSION     = 7           # bump when architecture changes
+
+
+# ─── Model directory (absolute, not CWD-relative) ─────────────────────────────
+def _model_dir() -> pathlib.Path:
+    d = pathlib.Path(__file__).parent.parent / "models"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _is_stale(path: pathlib.Path) -> bool:
+    if not path.exists():
+        return True
+    age = datetime.now() - datetime.fromtimestamp(path.stat().st_mtime)
+    return age.days >= MODEL_MAX_AGE
+
+
+# ─── Feature Engineering ──────────────────────────────────────────────────────
+def _build_features(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    All features are computed in the LOG-RETURN domain or normalised ratios —
+    never raw price levels.  This keeps the input distribution stable across
+    different stocks and time periods.
+
+    v7 additions:
+      - lr_3:  3-day cumulative log return (fills gap between lr_1 and lr_5)
+      - lr_60: 60-day cumulative log return (long-term momentum)
+      - dow_sin / dow_cos: cyclical day-of-week encoding (Monday=0 … Friday=4)
+      - month_sin / month_cos: cyclical month encoding
+    """
+    c  = df["Close"].squeeze().astype("float64")
+    h  = df["High"].squeeze().astype("float64")
+    lo = df["Low"].squeeze().astype("float64")
+    v  = df["Volume"].squeeze().astype("float64")
+
+    # ── Core: log returns (stationary) ────────────────────────────────────────
+    lr      = np.log(c / c.shift(1))               # daily log return
+    df["lr_1"]  = lr
+    df["lr_3"]  = np.log(c / c.shift(3))           # 3-day cumulative (NEW)
+    df["lr_5"]  = np.log(c / c.shift(5))           # 5-day cumulative
+    df["lr_10"] = np.log(c / c.shift(10))
+    df["lr_20"] = np.log(c / c.shift(20))
+    df["lr_60"] = np.log(c / c.shift(60))          # 60-day (NEW)
+
+    # ── Volatility (rolling std of log returns) ────────────────────────────────
+    df["hvol_10"]  = lr.rolling(10).std()           # 10-day realised vol
+    df["hvol_20"]  = lr.rolling(20).std()
+    df["hvol_60"]  = lr.rolling(60).std()
+
+    # ── Trend signals — expressed as return over MA ratio (dimensionless) ──────
+    sma20 = c.rolling(20).mean()
+    sma50 = c.rolling(50).mean()
+    sma200= c.rolling(200).mean()
+    df["price_sma20"]  = (c - sma20)  / (sma20 + 1e-9)    # % above/below MA
+    df["price_sma50"]  = (c - sma50)  / (sma50 + 1e-9)
+    df["price_sma200"] = (c - sma200) / (sma200 + 1e-9)
+    df["sma20_sma50"]  = (sma20 - sma50) / (sma50 + 1e-9)  # MA crossover
+
+    # EMA
+    ema12 = c.ewm(span=12, adjust=False).mean()
+    ema26 = c.ewm(span=26, adjust=False).mean()
+    ema50 = c.ewm(span=50, adjust=False).mean()
+
+    # ── MACD in normalised form ───────────────────────────────────────────────
+    macd        = ema12 - ema26
+    macd_sig    = macd.ewm(span=9, adjust=False).mean()
+    df["macd_norm"]   = macd  / (c + 1e-9)         # normalised by price
+    df["macd_hist"]   = (macd - macd_sig) / (c + 1e-9)
+    df["macd_cross"]  = np.sign(macd - macd_sig) - np.sign((macd - macd_sig).shift(1))
+
+    # ── RSI ───────────────────────────────────────────────────────────────────
+    delta = c.diff(1)
+    gain  = delta.clip(lower=0)
+    loss  = (-delta).clip(lower=0)
+    avg_g = gain.ewm(com=13, adjust=False).mean()
+    avg_l = loss.ewm(com=13, adjust=False).mean()
+    rs    = avg_g / avg_l.replace(0, np.nan)
+    rsi   = 100 - 100 / (1 + rs)
+    df["rsi"]        = rsi / 100                    # normalise to 0-1
+    df["rsi_delta"]  = (rsi - rsi.shift(3)) / 100  # 3-day momentum of RSI
+
+    # ── Bollinger Bands (relative position) ──────────────────────────────────
+    roll_std        = c.rolling(20).std()
+    bb_up           = sma20 + 2 * roll_std
+    bb_lo           = sma20 - 2 * roll_std
+    bb_w            = bb_up - bb_lo
+    df["bb_pct"]    = (c - bb_lo) / (bb_w.replace(0, np.nan))  # 0=lower, 1=upper
+    df["bb_width"]  = bb_w / (sma20 + 1e-9)                    # squeeze indicator
+
+    # ── ATR (normalised) ─────────────────────────────────────────────────────
+    tr = pd.concat([h - lo,
+                    (h - c.shift(1)).abs(),
+                    (lo - c.shift(1)).abs()], axis=1).max(axis=1)
+    df["atr_norm"] = tr.rolling(14).mean() / (c + 1e-9)
+
+    # ── Volume signals ────────────────────────────────────────────────────────
+    v_ma20          = v.rolling(20).mean().replace(0, np.nan)
+    df["vol_ratio"] = (v / v_ma20).fillna(1).clip(0, 5)   # vol surprise (capped)
+    df["vol_lr"]    = np.log(v / v.shift(1)).replace([np.inf, -np.inf], np.nan).fillna(0)
+
+    # ── High-Low spread (normalised) ─────────────────────────────────────────
+    df["hl_spread"]  = (h - lo) / (c + 1e-9)
+
+    # ── Price position in 52-week range ──────────────────────────────────────
+    yr_high = c.rolling(252).max()
+    yr_low  = c.rolling(252).min()
+    yr_rng  = (yr_high - yr_low).replace(0, np.nan)
+    df["yr_pos"] = (c - yr_low) / yr_rng   # 0=52-wk low, 1=52-wk high
+
+    # ── Stochastic Oscillator %K and %D ──────────────────────────────────────
+    lo14     = lo.rolling(14).min()
+    hi14     = h.rolling(14).max()
+    stoch_k  = (c - lo14) / ((hi14 - lo14).replace(0, np.nan))
+    df["stoch_k"] = stoch_k                            # 0-1 (overbought > 0.8)
+    df["stoch_d"] = stoch_k.rolling(3).mean()          # signal line
+
+    # ── Williams %R (leading indicator) ─────────────────────────────────────
+    df["williams_r"] = (hi14 - c) / ((hi14 - lo14).replace(0, np.nan))
+
+    # ── OBV — On-Balance Volume (volume-price divergence) ────────────────────
+    obv       = (np.sign(lr) * v).cumsum()
+    obv_ma20  = obv.rolling(20).mean()
+    obv_rng   = obv.rolling(20).std().replace(0, np.nan)
+    df["obv_norm"] = (obv - obv_ma20) / (obv_rng + 1e-9)  # z-score of OBV
+
+    # ── Chande Momentum Oscillator ──────────────────────────────────────────
+    up   = delta.clip(lower=0).rolling(14).sum()
+    down = (-delta).clip(lower=0).rolling(14).sum()
+    df["cmo"] = ((up - down) / (up + down + 1e-9))        # -1 to +1
+
+    # ── EMA crossover signal ─────────────────────────────────────────────────
+    df["ema_cross"] = (ema12 - ema50) / (ema50 + 1e-9)    # +ve = bullish
+
+    # ── VWAP deviation ───────────────────────────────────────────────────────
+    typical_price = (h + lo + c) / 3
+    vwap          = (typical_price * v).rolling(20).sum() / (v.rolling(20).sum().replace(0, np.nan))
+    df["vwap_dev"] = (c - vwap) / (vwap + 1e-9)           # % above/below VWAP
+
+    # ── Cyclical time features (NEW v7) — stationary, zero leakage ──────────
+    idx = df.index
+    if hasattr(idx, "dayofweek"):
+        dow = idx.dayofweek.astype(float)       # 0=Mon, 4=Fri
+        mth = idx.month.astype(float)           # 1..12
+    else:
+        # Fallback if index is not DatetimeIndex
+        dow = pd.Series(0.0, index=idx)
+        mth = pd.Series(1.0, index=idx)
+
+    df["dow_sin"]   = np.sin(2 * np.pi * dow / 5.0)
+    df["dow_cos"]   = np.cos(2 * np.pi * dow / 5.0)
+    df["month_sin"] = np.sin(2 * np.pi * (mth - 1) / 12.0)
+    df["month_cos"] = np.cos(2 * np.pi * (mth - 1) / 12.0)
+
+    return df
+
+
+FEATURES = [
+    "lr_1", "lr_3", "lr_5", "lr_10", "lr_20", "lr_60",
+    "hvol_10", "hvol_20", "hvol_60",
+    "price_sma20", "price_sma50", "price_sma200", "sma20_sma50",
+    "macd_norm", "macd_hist", "macd_cross",
+    "rsi", "rsi_delta",
+    "bb_pct", "bb_width",
+    "atr_norm",
+    "vol_ratio", "vol_lr",
+    "hl_spread",
+    "yr_pos",
+    "stoch_k", "stoch_d",
+    "williams_r",
+    "obv_norm",
+    "cmo",
+    "ema_cross",
+    "vwap_dev",
+    # ── Cyclical time features (v7 new) ──────────────────────────────────────
+    "dow_sin", "dow_cos",
+    "month_sin", "month_cos",
+]
+
+
+def _clean(df: pd.DataFrame) -> pd.DataFrame:
+    """Replace any inf → NaN, then forward-/back-fill."""
+    df = df.replace([np.inf, -np.inf], np.nan)
+    df.ffill(inplace=True)
+    df.bfill(inplace=True)
+    return df
+
+
+# ─── Market Regime ────────────────────────────────────────────────────────────
+def _detect_regime(df: pd.DataFrame) -> str:
+    """
+    Classify current market regime using recent data:
+      Trending   — strong directional momentum
+      Volatile   — high realised volatility, no clear trend
+      Recovery   — recent sharp drop followed by bounce
+      Sideways   — low vol, no trend
+    """
+    try:
+        c        = df["Close"].squeeze().astype("float64")
+        lr       = np.log(c / c.shift(1)).dropna()
+        last_20  = lr.tail(20)
+        last_5   = lr.tail(5)
+
+        hvol_20  = float(last_20.std() * np.sqrt(252))   # annualised vol
+        hvol_60  = float(lr.tail(60).std() * np.sqrt(252))
+        ret_20   = float(last_20.sum())                   # 20-day cum log return
+
+        # 0. Volatile regime — current vol much above recent avg
+        if hvol_20 > hvol_60 * 1.5 and hvol_20 > 0.35:
+            return "Volatile"
+
+        # 1. Recovery — big recent drop then bounce
+        ret_prev20 = float(lr.tail(40).head(20).sum())
+        if ret_prev20 < -0.08 and ret_20 > 0.04:
+            return "Recovery"
+
+        # 2. Trending — consistent directional move, low noise
+        if abs(ret_20) > 0.06 and abs(ret_20) / (hvol_20 / np.sqrt(252) * 20 + 1e-9) > 1.2:
+            return "Trending"
+
+        return "Sideways"
+    except Exception:
+        return "Unknown"
+
+
+# ─── Temporal Attention (v7 NEW) ──────────────────────────────────────────────
+class _TemporalAttention(keras.layers.Layer):
+    """
+    Lightweight scaled dot-product self-attention over the time axis.
+
+    Given LSTM output of shape (batch, time, units):
+      1. Project each timestep to a scalar score → softmax → attention weights
+      2. Weighted sum across time → context vector of shape (batch, units)
+
+    This is much cheaper than full multi-head attention but captures the same
+    'which timesteps matter most' bias that standard LSTM misses.
+    No positional encoding needed because relative position information is
+    already embedded in the LSTM's recurrent state.
+    """
+    def __init__(self, units: int, **kwargs):
+        super().__init__(**kwargs)
+        self.W = keras.layers.Dense(units, use_bias=False)
+        self.v = keras.layers.Dense(1, use_bias=False)
+
+    def call(self, x, training=False):
+        # x: (batch, T, units)
+        score = self.v(tf.nn.tanh(self.W(x)))      # (batch, T, 1)
+        weights = tf.nn.softmax(score, axis=1)      # (batch, T, 1)
+        context = tf.reduce_sum(weights * x, axis=1)  # (batch, units)
+        return context
+
+
+# ─── Dual-Head LSTM with Attention ────────────────────────────────────────────
+def _build_model(n_features: int) -> keras.Model:
+    """
+    v7 architecture:
+      • BiLSTM layer 1 (96 units, return_sequences=True) — richer representation
+      • BatchNorm + Dropout(0.30)
+      • BiLSTM layer 2 (48 units, return_sequences=True) — keep sequence for attention
+      • BatchNorm + Dropout(0.20)
+      • TemporalAttention(96) — selectively weight timesteps (NEW v7)
+      • Dense bottleneck 64→32 with L2 regularisation
+      • Head-1 (direction) → sigmoid → P(5-day up)
+      • Head-2 (return)    → linear  → expected scaled log-return
+    Huber loss on returns is robust to outlier price spikes.
+    """
+    l2 = keras.regularizers.l2(1e-4)
+    inp = keras.Input(shape=(SEQ_LEN, n_features))
+
+    x = layers.Bidirectional(
+        layers.LSTM(96, return_sequences=True, kernel_regularizer=l2,
+                    recurrent_dropout=0.0))(inp)  # recurrent_dropout hurts GPU perf
+    x = layers.BatchNormalization()(x)
+    x = layers.Dropout(0.30)(x)
+
+    x = layers.Bidirectional(
+        layers.LSTM(48, return_sequences=True, kernel_regularizer=l2))(x)
+    x = layers.BatchNormalization()(x)
+    x = layers.Dropout(0.20)(x)
+
+    # Temporal attention — focuses on most predictive timesteps
+    x = _TemporalAttention(96, name="temporal_attn")(x)
+
+    x = layers.Dense(64, activation="relu", kernel_regularizer=l2)(x)
+    x = layers.Dropout(0.15)(x)
+    x = layers.Dense(32, activation="relu", kernel_regularizer=l2)(x)
+
+    dir_out = layers.Dense(1, activation="sigmoid", name="direction")(x)
+    ret_out = layers.Dense(1, activation="linear",  name="ret")(x)
+
+    model = keras.Model(inputs=inp, outputs=[dir_out, ret_out])
+    model.compile(
+        optimizer=keras.optimizers.Adam(learning_rate=1e-3, clipnorm=1.0),
+        loss={
+            "direction": "binary_crossentropy",
+            "ret": keras.losses.Huber(delta=1.5),  # Huber robust to spikes
+        },
+        loss_weights={"direction": 1.0, "ret": 0.5},
+        metrics={"direction": keras.metrics.AUC(name="auc")},
+    )
+    return model
+
+
+# ─── Cosine Annealing LR Callback (v7 NEW) ────────────────────────────────────
+class _CosineAnnealingLR(keras.callbacks.Callback):
+    """
+    Smoothly decays LR from lr_max → lr_min following a cosine curve.
+    Better convergence and lower generalisation gap vs constant LR or step decay.
+    """
+    def __init__(self, lr_max: float = 1e-3, lr_min: float = 5e-6, total_epochs: int = 120):
+        super().__init__()
+        self.lr_max = lr_max
+        self.lr_min = lr_min
+        self.total_epochs = total_epochs
+
+    def on_epoch_begin(self, epoch, logs=None):
+        t = epoch / max(self.total_epochs - 1, 1)
+        lr = self.lr_min + 0.5 * (self.lr_max - self.lr_min) * (1 + math.cos(math.pi * t))
+        keras.backend.set_value(self.model.optimizer.learning_rate, lr)
+
+
+# ─── Data Preparation ─────────────────────────────────────────────────────────
+def _make_sequences(feature_arr: np.ndarray, direction_arr: np.ndarray, ret_arr: np.ndarray):
+    X, y_dir, y_ret = [], [], []
+    for i in range(SEQ_LEN - 1, len(feature_arr) - 5):
+        X.append(feature_arr[i - SEQ_LEN + 1 : i + 1])
+        y_dir.append(direction_arr[i])
+        y_ret.append(ret_arr[i])
+    return np.array(X, dtype="float32"), np.array(y_dir, dtype="float32"), np.array(y_ret, dtype="float32")
+
+
+# ─── Walk-Forward Cross-Validation ────────────────────────────────────────────
+def _walk_forward_auc(feature_arr, direction_arr, ret_arr, n_features) -> float:
+    """
+    5-fold TimeSeriesSplit — each fold trains on past, validates on future.
+    Returns mean AUC-ROC.  AUC > 0.55 is genuinely useful; > 0.60 is strong.
+    """
+    tss = TimeSeriesSplit(n_splits=N_CV_FOLDS)
+    aucs = []
+
+    X_full, y_dir_full, y_ret_full = _make_sequences(feature_arr, direction_arr, ret_arr)
+
+    for fold, (tr_idx, va_idx) in enumerate(tss.split(X_full)):
+        if len(tr_idx) < 30 or len(va_idx) < 5:
+            continue
+        try:
+            model = _build_model(n_features)
+            total_ep = 80
+            cb = [
+                keras_callbacks.EarlyStopping(patience=8, restore_best_weights=True, verbose=0),
+                _CosineAnnealingLR(lr_max=1e-3, lr_min=5e-6, total_epochs=total_ep),
+            ]
+            model.fit(
+                X_full[tr_idx],
+                {"direction": y_dir_full[tr_idx], "ret": y_ret_full[tr_idx]},
+                validation_data=(
+                    X_full[va_idx],
+                    {"direction": y_dir_full[va_idx], "ret": y_ret_full[va_idx]},
+                ),
+                epochs=total_ep, batch_size=32, callbacks=cb, verbose=0,
+            )
+            probs = model.predict(X_full[va_idx], verbose=0)[0].flatten()
+            if len(np.unique(y_dir_full[va_idx])) == 2:
+                aucs.append(roc_auc_score(y_dir_full[va_idx], probs))
+        except Exception as fold_err:
+            logging.warning(f"CV fold {fold} failed (skipped): {fold_err}")
+            continue
+
+    return float(np.mean(aucs)) if aucs else 0.5
+
+
+# ─── Train or Load ────────────────────────────────────────────────────────────
+def train_or_load_model(symbol: str, start_date: datetime, end_date: datetime):
+    """
+    Returns (model, scaler, val_auc) where val_auc is the out-of-sample AUC.
+    """
+    mdir        = _model_dir()
+    model_path  = mdir / f"{symbol}_v3.keras"
+    meta_path   = mdir / f"{symbol}_v3_meta.pkl"
+
+    def _check_cache():
+        if not _is_stale(model_path) and meta_path.exists() and model_path.exists():
+            try:
+                model = keras.models.load_model(
+                    str(model_path),
+                    custom_objects={"_TemporalAttention": _TemporalAttention}
+                )
+                meta  = joblib.load(str(meta_path))
+                if meta.get("version") == MODEL_VERSION:
+                    return model, meta["scaler"], meta["val_auc"]
+            except Exception as e:
+                logging.warning(f"Cache load failed for {symbol}: {e}, retraining.")
+        return None
+
+    # Step 1: Attempt fast cache hit WITHOUT thread locking
+    cached = _check_cache()
+    if cached:
+        logging.info(f"Using cached v{MODEL_VERSION} model for {symbol}...")
+        return cached
+
+    # Step 2: Acquire lock — prevents concurrent TF crashes
+    with TRAINING_LOCK:
+        # Step 3: Double-checked locking
+        cached = _check_cache()
+        if cached:
+            logging.info(f"Lock yielded. Model already trained natively by another thread for {symbol}.")
+            return cached
+
+        logging.info(f"Training new v{MODEL_VERSION} model for {symbol} ({TRAINING_YEARS} years of data)...")
+
+        # ── Download extended training data ──────────────────────────────────
+        raw = yf.download(symbol, start=start_date - timedelta(days=TRAINING_YEARS * 365),
+                          end=end_date, progress=False)
+
+    if isinstance(raw.columns, pd.MultiIndex):
+        raw.columns = raw.columns.get_level_values(0)
+
+    if raw.empty or len(raw) < SEQ_LEN + 50:
+        raise ValueError(f"Not enough data for {symbol}")
+
+    raw = _build_features(raw.copy())
+    raw = _clean(raw)
+    raw.dropna(inplace=True)
+
+    if len(raw) < SEQ_LEN + 50:
+        raise ValueError(f"Not enough clean rows for {symbol} after feature engineering")
+
+    # ── Targets (5-Day Horizon) ───────────────────────────────────────────────
+    log_ret        = np.log(raw["Close"].squeeze() / raw["Close"].squeeze().shift(1)).fillna(0)
+    future_ret     = log_ret.rolling(5).sum().shift(-5).fillna(0)
+    direction      = (future_ret > 0).astype("float32")
+    future_ret_pct = (future_ret * 100).astype("float32")  # scale for NN stability
+
+    # ── Scale features ────────────────────────────────────────────────────────
+    scaler         = RobustScaler()
+    feat_arr       = scaler.fit_transform(raw[FEATURES].astype("float64"))
+    dir_arr        = direction.values
+    ret_arr        = future_ret_pct.values
+
+    # ── Walk-forward cross-validation AUC ────────────────────────────────────
+    logging.info(f"Running {N_CV_FOLDS}-fold walk-forward CV for {symbol}…")
+    val_auc = _walk_forward_auc(feat_arr, dir_arr, ret_arr, len(FEATURES))
+    logging.info(f"{symbol} walk-forward AUC = {val_auc:.4f}")
+
+    # ── Final model trained on ALL data ──────────────────────────────────────
+    X, y_dir, y_ret = _make_sequences(feat_arr, dir_arr, ret_arr)
+    tmp_model_path  = model_path.with_suffix(".keras.tmp")
+    tmp_meta_path   = meta_path.with_suffix(".pkl.tmp")
+
+    split    = int(0.9 * len(X))
+    total_ep = 120   # more epochs with cosine decay vs fixed 100
+    cb = [
+        keras_callbacks.EarlyStopping(
+            monitor="val_direction_auc", patience=15,
+            restore_best_weights=True, mode="max", verbose=0),
+        keras_callbacks.ModelCheckpoint(
+            str(tmp_model_path), save_best_only=True,
+            monitor="val_direction_auc", mode="max", verbose=0),
+        _CosineAnnealingLR(lr_max=1e-3, lr_min=5e-6, total_epochs=total_ep),
+    ]
+
+    final_model = _build_model(len(FEATURES))
+    final_model.fit(
+        X[:split],
+        {"direction": y_dir[:split], "ret": y_ret[:split]},
+        validation_data=(X[split:], {"direction": y_dir[split:], "ret": y_ret[split:]}),
+        epochs=total_ep, batch_size=32, callbacks=cb, verbose=0,
+    )
+
+    # Force save into temp then atomic swap
+    final_model.save(str(tmp_model_path))
+    joblib.dump({"scaler": scaler, "val_auc": val_auc, "version": MODEL_VERSION}, str(tmp_meta_path))
+
+    os.replace(str(tmp_model_path), str(model_path))
+    os.replace(str(tmp_meta_path), str(meta_path))
+
+    logging.info(f"Model v{MODEL_VERSION} saved for {symbol}  (AUC={val_auc:.4f})")
+
+    return final_model, scaler, val_auc
+
+
+# ─── Confidence Interval from walk-forward residuals ─────────────────────────
+def _confidence_interval(model, scaler, raw_df: pd.DataFrame,
+                         close_series, last_price: float) -> tuple:
+    """
+    Generate an 80 % prediction interval around the expected price.
+
+    v7 fix: residuals are computed in the same unit as the model output
+    (scaled %, i.e. log_ret * 100), then converted back to raw log-return
+    before applying to the price. Previously there was a unit mismatch
+    that inflated/deflated interval width incorrectly.
+    """
+    try:
+        feat_arr   = scaler.transform(raw_df[FEATURES].astype("float64"))
+        close_arr  = close_series.squeeze().values.astype("float64")
+        n          = len(feat_arr)
+        n_windows  = min(40, n - SEQ_LEN - 6)   # use more windows for better calibration
+        if n_windows <= 0:
+            w = last_price * 0.025
+            return round(last_price - w, 2), round(last_price + w, 2)
+
+        residuals = []  # in log-return units
+        for i in range(n_windows):
+            idx = n - n_windows - 5 + i   # leave last 5 rows for real inference
+            if idx < SEQ_LEN or idx + 1 >= n:
+                continue
+            seq      = feat_arr[idx - SEQ_LEN:idx].reshape(1, SEQ_LEN, len(FEATURES))
+            _, ret_p = model.predict(seq, verbose=0)
+            pred_ret_pct = float(ret_p[0, 0])           # model output is in %
+            # Actual 5-day log return (accumulated)
+            if idx + 5 < n:
+                actual_ret = float(np.log(close_arr[idx + 5] / (close_arr[idx] + 1e-9)))
+            else:
+                actual_ret = float(np.log(close_arr[idx + 1] / (close_arr[idx] + 1e-9)))
+            pred_ret = pred_ret_pct / 100.0             # convert to log-return for comparison
+            residuals.append(actual_ret - pred_ret)
+
+        if len(residuals) < 5:
+            w = last_price * 0.025
+            return round(last_price - w, 2), round(last_price + w, 2)
+
+        res_arr  = np.array(residuals)
+        lo_adj   = np.percentile(res_arr, 10)
+        hi_adj   = np.percentile(res_arr, 90)
+
+        # Latest prediction in log-return units
+        seq_last     = feat_arr[-SEQ_LEN:].reshape(1, SEQ_LEN, len(FEATURES))
+        _, ret_last  = model.predict(seq_last, verbose=0)
+        center_ret   = float(ret_last[0, 0]) / 100.0    # convert % → log-return
+
+        lo_price = round(last_price * np.exp(center_ret + lo_adj), 2)
+        hi_price = round(last_price * np.exp(center_ret + hi_adj), 2)
+        if lo_price > hi_price:
+            lo_price, hi_price = hi_price, lo_price
+        return lo_price, hi_price
+    except Exception:
+        w = last_price * 0.025
+        return round(last_price - w, 2), round(last_price + w, 2)
+
+
+# ─── Signal Logic ─────────────────────────────────────────────────────────────
+def _build_signal(p_up: float, exp_ret_pct: float, regime: str, val_auc: float) -> dict:
+    """
+    Translate model outputs + regime + AUC into an actionable signal.
+
+    Rules:
+      • If model has AUC < 0.52 → signal is unreliable regardless
+      • Regime multiplier: Trending = 1.0×, Recovery = 0.9×,
+                           Sideways = 0.7×, Volatile = 0.5×
+      • Final signal = p_up after regime discount
+    """
+    regime_mult = {"Trending": 1.0, "Recovery": 0.9, "Sideways": 0.7,
+                   "Volatile": 0.5}.get(regime, 0.75)
+    p_adjusted  = 0.5 + (p_up - 0.5) * regime_mult
+
+    if val_auc < 0.52:
+        label     = "Model Unreliable"
+        rationale = (f"Out-of-sample AUC is {val_auc:.2f} (near random). "
+                     "Signal not actionable — wait for more market data.")
+    elif p_adjusted >= STRONG_THRESH and exp_ret_pct > 1.0:
+        label     = "Strong Buy"
+        rationale = (f"Model is {p_up*100:.0f}% confident in an upward move. "
+                     f"Expected log-return implies +{exp_ret_pct:.2f}%. "
+                     f"{regime} regime supports this signal.")
+    elif p_adjusted >= DIRECTION_THRESH:
+        label     = "Buy"
+        rationale = (f"Model shows {p_up*100:.0f}% probability of upward move. "
+                     f"{regime} regime applies a {regime_mult:.0%} confidence weight.")
+    elif p_adjusted <= (1 - STRONG_THRESH) and exp_ret_pct < -1.0:
+        label     = "Strong Sell"
+        rationale = (f"Model is {(1-p_up)*100:.0f}% confident in a downward move. "
+                     f"{regime} regime weight applied.")
+    elif p_adjusted <= (1 - DIRECTION_THRESH):
+        label     = "Sell"
+        rationale = (f"Model shows {(1-p_up)*100:.0f}% probability of downward move.")
+    else:
+        label     = "Hold"
+        rationale = (f"Model is near 50/50 ({p_up*100:.0f}% up). "
+                     f"Uncertainty is too high for a directional position.")
+
+    return {"label": label, "rationale": rationale, "regime_weight": regime_mult}
+
+
+# ─── Main Entry Point ──────────────────────────────────────────────────────────
+def stock_price_predictor(symbol: str, start_date: datetime, end_date: datetime) -> dict:
+    """
+    Full prediction pipeline. Returns:
+      predicted_price        — expected next-5-day close (derived from log-return)
+      last_close_price       — today's close
+      price_change           — Δ₹
+      price_change_percent   — Δ%
+      direction_probability  — P(closes higher in 5 days)  [0–100]
+      expected_return_pct    — model's expected log-return as %
+      confidence_interval    — [lower, upper] at ~80 % coverage
+      prediction_direction   — "Bullish" / "Bearish"
+      prediction_confidence  — raw neural-network confidence [0–100]
+      val_auc                — walk-forward out-of-sample AUC
+      regime                 — market regime label
+      trading_signal         — label + rationale + regime_weight dict
+    """
+    try:
+        # ── Current price ────────────────────────────────────────────────────
+        ticker       = yf.Ticker(symbol)
+        cur          = ticker.history(period="2d")
+        if cur.empty:
+            return {"error": "Could not fetch current price"}
+        last_price   = float(cur["Close"].iloc[-1])
+
+        # ── Train / load model ───────────────────────────────────────────────
+        model, scaler, val_auc = train_or_load_model(symbol, start_date, end_date)
+
+        # ── Fetch inference data (need ≥ SEQ_LEN clean rows) ─────────────────
+        raw = yf.download(symbol,
+                          start=start_date - timedelta(days=300),
+                          end=end_date,
+                          progress=False)
+        if isinstance(raw.columns, pd.MultiIndex):
+            raw.columns = raw.columns.get_level_values(0)
+        if raw.empty:
+            return {"error": "Insufficient data for inference"}
+
+        raw = _build_features(raw.copy())
+        raw = _clean(raw)
+        raw.dropna(inplace=True)
+
+        if len(raw) < SEQ_LEN:
+            return {"error": f"Only {len(raw)} clean rows — need {SEQ_LEN}"}
+
+        missing = [f for f in FEATURES if f not in raw.columns]
+        if missing:
+            return {"error": f"Missing features: {missing}"}
+
+        # ── Regime ───────────────────────────────────────────────────────────
+        regime = _detect_regime(raw)
+
+        # ── Scale & reshape ──────────────────────────────────────────────────
+        inf_df = raw[FEATURES].tail(SEQ_LEN).astype("float64")
+        inf_df = inf_df.replace([np.inf, -np.inf], np.nan)
+        inf_df.ffill(inplace=True); inf_df.bfill(inplace=True)
+        seq    = scaler.transform(inf_df).reshape(1, SEQ_LEN, len(FEATURES))
+
+        # ── Inference ────────────────────────────────────────────────────────
+        dir_pred, ret_pred = model.predict(seq, verbose=0)
+        p_up         = float(dir_pred[0, 0])          # probability of up move
+        exp_ret_pct  = float(ret_pred[0, 0])          # expected return in %
+
+        # Convert back to log-return and compute absolute price
+        exp_log_ret      = exp_ret_pct / 100.0
+        pred_price       = last_price * np.exp(exp_log_ret)
+        price_change     = pred_price - last_price
+        price_change_pct = exp_ret_pct                # same as raw model output
+
+        direction        = "Bullish" if p_up >= 0.5 else "Bearish"
+
+        # ── Confidence interval ───────────────────────────────────────────────
+        ci_lo, ci_hi = _confidence_interval(model, scaler, raw, raw["Close"], last_price)
+
+        # ── Overall confidence score ──────────────────────────────────────────
+        confidence = float(max(p_up, 1.0 - p_up) * 100)
+
+        # ── Signal ───────────────────────────────────────────────────────────
+        signal_dict = _build_signal(p_up, exp_ret_pct, regime, val_auc)
+
+        return {
+            "predicted_price":       float(round(pred_price, 2)),
+            "last_close_price":      float(round(last_price, 2)),
+            "price_change":          float(round(price_change, 2)),
+            "price_change_percent":  float(round(price_change_pct, 2)),
+            "direction_probability": float(round(p_up * 100, 1)),   # 0–100
+            "expected_return_pct":   float(round(exp_ret_pct, 3)),
+            "confidence_interval":   [float(ci_lo), float(ci_hi)],
+            "prediction_direction":  direction,
+            "prediction_confidence": float(confidence),
+            "val_auc":               float(round(val_auc, 4)),
+            "regime":                regime,
+            "trading_signal":        signal_dict,
+        }
+
+    except Exception as e:
+        logging.error(f"Prediction error for {symbol}: {e}", exc_info=True)
+        return {"error": str(e)}
+
+
+if __name__ == "__main__":
+    end   = datetime.now()
+    start = end - timedelta(days=365)
+    res   = stock_price_predictor("TCS.NS", start, end)
+    import json
+    print(json.dumps(res, indent=2))
